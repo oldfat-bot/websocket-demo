@@ -279,8 +279,11 @@ function pairSides() {
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://x');
   // Shortcut: /vnc -> noVNC page prefilled with the relay URL (token from env)
+  // NOTE: noVNC's host defaults to '' so it resolves `path` relative to the
+  // page URL (/novnc/vnc.html) -> wss://host/novnc/vnc-relay (wrong). Pass
+  // host explicitly so it builds the absolute wss://host/vnc-relay URL.
   if (u.pathname === '/vnc' && RELAY_TOKEN) {
-    const target = '/novnc/vnc.html?path=' + encodeURIComponent('vnc-relay?role=browser&token=' + RELAY_TOKEN) + '&autoconnect=1&reconnect=1&reconnect_delay=3';
+    const target = '/novnc/vnc.html?path=' + encodeURIComponent('vnc-relay?role=browser&token=' + RELAY_TOKEN) + '&host=' + encodeURIComponent(req.headers.host || '') + '&autoconnect=1&reconnect=1&reconnect_delay=3';
     res.writeHead(302, { Location: target });
     res.end();
     return;
@@ -312,8 +315,10 @@ server.on('upgrade', (req, sock, head) => {
   const u = new URL(req.url || '/', 'http://x');
   const key = req.headers['sec-websocket-key'];
   if (!key) { try { sock.destroy(); } catch (e) {} return; }
-  // VNC relay branch (additive)
-  if (u.pathname === RELAY_PATH) {
+  // VNC relay branch (additive). Also accept /novnc/vnc-relay: noVNC with an
+  // empty host resolves `path` relative to /novnc/vnc.html, so a directly
+  // opened page URL connects here instead of /vnc-relay.
+  if (u.pathname === RELAY_PATH || u.pathname === '/novnc' + RELAY_PATH) {
     const token = u.searchParams.get('token') || '';
     const role = u.searchParams.get('role') || '';
     if (!RELAY_TOKEN || token !== RELAY_TOKEN || (role !== 'desktop' && role !== 'browser')) {
