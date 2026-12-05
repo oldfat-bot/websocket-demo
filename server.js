@@ -208,14 +208,22 @@ let relayBrowser = null;
 
 function makeRelaySide(sock, role) {
   const side = { sock, role, buf: Buffer.alloc(0), msgBuf: Buffer.alloc(0), closed: false, peer: null, pending: Buffer.alloc(0) };
+  // Keepalive: the Amverum ingress kills idle WebSocket connections after
+  // ~50s (1006). Ping every 20s so neither side ever idles out.
+  side.pingTimer = setInterval(() => {
+    if (side.closed) return;
+    try { sock.write(encodeFrame(Buffer.alloc(0), 9)); } catch (e) {}
+  }, 20000);
   function closeAll() {
     if (side.closed) return;
     side.closed = true;
+    clearInterval(side.pingTimer);
     const peer = side.peer;
     side.peer = null;
     if (peer && !peer.closed) {
       peer.closed = true;
       peer.peer = null;
+      clearInterval(peer.pingTimer);
       try { peer.sock.destroy(); } catch (e) {}
     }
     try { sock.destroy(); } catch (e) {}
@@ -252,11 +260,27 @@ function makeRelaySide(sock, role) {
   return side;
 }
 
+// Pair a waiting browser with a (re)connected desktop, flushing anything
+// the desktop already sent (x11vnc's RFB version string).
+function pairSides() {
+  if (!relayDesktop || relayDesktop.closed || !relayBrowser || relayBrowser.closed) return;
+  if (relayDesktop.peer || relayBrowser.peer) return;
+  relayBrowser.peer = relayDesktop;
+  relayDesktop.peer = relayBrowser;
+  for (const [from, to] of [[relayDesktop, relayBrowser], [relayBrowser, relayDesktop]]) {
+    if (from.pending.length) {
+      const m = from.pending;
+      from.pending = Buffer.alloc(0);
+      try { to.sock.write(encodeFrame(m, 2)); } catch (e) {}
+    }
+  }
+}
+
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://x');
   // Shortcut: /vnc -> noVNC page prefilled with the relay URL (token from env)
   if (u.pathname === '/vnc' && RELAY_TOKEN) {
-    const target = '/novnc/vnc.html?path=' + encodeURIComponent('vnc-relay?role=browser&token=' + RELAY_TOKEN) + '&autoconnect=1';
+    const target = '/novnc/vnc.html?path=' + encodeURIComponent('vnc-relay?role=browser&token=' + RELAY_TOKEN) + '&autoconnect=1&reconnect=1&reconnect_delay=3';
     res.writeHead(302, { Location: target });
     res.end();
     return;
@@ -303,21 +327,11 @@ server.on('upgrade', (req, sock, head) => {
         try { relayDesktop.sock.destroy(); } catch (e) {}
       }
       relayDesktop = makeRelaySide(sock, 'desktop');
+      pairSides(); // a browser may already be waiting
     } else {
-      if (!relayDesktop || relayDesktop.closed) { try { sock.destroy(); } catch (e) {} return; } // no desktop yet
       if (relayBrowser && !relayBrowser.closed) { try { sock.destroy(); } catch (e) {} return; } // one browser at a time
       relayBrowser = makeRelaySide(sock, 'browser');
-      relayBrowser.peer = relayDesktop;
-      relayDesktop.peer = relayBrowser;
-      // Flush anything the desktop already sent before the browser paired
-      // (e.g. x11vnc's RFB version string).
-      for (const [from, to] of [[relayDesktop, relayBrowser], [relayBrowser, relayDesktop]]) {
-        if (from.pending.length) {
-          const m = from.pending;
-          from.pending = Buffer.alloc(0);
-          try { to.sock.write(encodeFrame(m, 2)); } catch (e) {}
-        }
-      }
+      pairSides(); // pairs at once if a desktop is up, else waits for it
     }
     if (head && head.length) sock.emit('data', head);
     return;
