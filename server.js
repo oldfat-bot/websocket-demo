@@ -2,12 +2,24 @@ import http from 'node:http';
 import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.APP_PORT || process.env.PORT || 8080);
 const ID = process.env.NODE_ID || '11111111-2222-3333-4444-555555555555';
 const UUID = Buffer.from(ID.replace(/-/g, ''), 'hex');
 const PATH = process.env.VLESS_PATH || '/vless';
 const TARGET_HOST = 'example.com';
+
+// ---- VNC relay (additive; VLESS path/UUID/entry untouched) ----
+// Browser (noVNC) <-> this relay <-> local relay-client <-> x11vnc.
+// Pure byte piping over WebSocket; the relay never parses RFB.
+// Token is required on both sides; unset VNC_RELAY_TOKEN disables the relay.
+const RELAY_TOKEN = process.env.VNC_RELAY_TOKEN || '';
+const RELAY_PATH = '/vnc-relay';
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const NOVNC_DIR = path.join(ROOT_DIR, 'public', 'novnc');
 
 function wsAccept(key) {
   return crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -190,15 +202,127 @@ function handleWs(sock) {
   });
 }
 
+// ---- VNC relay: one desktop connection + one browser connection, byte-piped ----
+let relayDesktop = null;
+let relayBrowser = null;
+
+function makeRelaySide(sock, role) {
+  const side = { sock, role, buf: Buffer.alloc(0), msgBuf: Buffer.alloc(0), closed: false, peer: null, pending: Buffer.alloc(0) };
+  function closeAll() {
+    if (side.closed) return;
+    side.closed = true;
+    const peer = side.peer;
+    side.peer = null;
+    if (peer && !peer.closed) {
+      peer.closed = true;
+      peer.peer = null;
+      try { peer.sock.destroy(); } catch (e) {}
+    }
+    try { sock.destroy(); } catch (e) {}
+    if (role === 'desktop' && relayDesktop === side) relayDesktop = null;
+    if (role === 'browser' && relayBrowser === side) relayBrowser = null;
+  }
+  side.closeAll = closeAll;
+  sock.on('error', closeAll);
+  sock.on('close', closeAll);
+  sock.on('data', (chunk) => {
+    if (side.closed) return;
+    side.buf = Buffer.concat([side.buf, chunk]);
+    while (true) {
+      const f = parseFrame(side.buf);
+      if (!f) break;
+      side.buf = f.rest;
+      if (f.opcode === 9) { try { sock.write(encodeFrame(f.payload, 10)); } catch (e) {} continue; }
+      if (f.opcode === 8) { closeAll(); return; }
+      side.msgBuf = Buffer.concat([side.msgBuf, f.payload]);
+      if (f.fin) {
+        const m = side.msgBuf;
+        side.msgBuf = Buffer.alloc(0);
+        const peer = side.peer;
+        if (peer && !peer.closed) {
+          try { peer.sock.write(encodeFrame(m, f.opcode === 1 ? 1 : 2)); } catch (e) {}
+        } else {
+          // No peer yet (RFB is server-speaks-first: x11vnc sends its version
+          // as soon as the desktop connects). Hold it for the peer that pairs later.
+          side.pending = Buffer.concat([side.pending, m]);
+        }
+      }
+    }
+  });
+  return side;
+}
+
 const server = http.createServer((req, res) => {
+  const u = new URL(req.url || '/', 'http://x');
+  // Shortcut: /vnc -> noVNC page prefilled with the relay URL (token from env)
+  if (u.pathname === '/vnc' && RELAY_TOKEN) {
+    const target = '/novnc/vnc.html?path=' + encodeURIComponent('vnc-relay?role=browser&token=' + RELAY_TOKEN) + '&autoconnect=1';
+    res.writeHead(302, { Location: target });
+    res.end();
+    return;
+  }
+  // Static noVNC files (additive; the plain 'ok' root is untouched)
+  if (u.pathname === '/novnc' || u.pathname === '/novnc/') {
+    res.writeHead(302, { Location: '/novnc/vnc.html' });
+    res.end();
+    return;
+  }
+  if (u.pathname.startsWith('/novnc/')) {
+    const rel = decodeURIComponent(u.pathname.slice('/novnc/'.length));
+    const file = path.normalize(path.join(NOVNC_DIR, rel));
+    if (!file.startsWith(NOVNC_DIR)) { res.writeHead(403); res.end('forbidden'); return; }
+    fs.readFile(file, (err, data) => {
+      if (err) { res.writeHead(404); res.end('not found'); return; }
+      const ext = path.extname(file).toLowerCase();
+      const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.map': 'application/json' }[ext] || 'application/octet-stream';
+      res.writeHead(200, { 'content-type': mime });
+      res.end(data);
+    });
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.end('ok');
 });
 
 server.on('upgrade', (req, sock, head) => {
-  if (req.url !== PATH) { try { sock.destroy(); } catch (e) {} return; }
+  const u = new URL(req.url || '/', 'http://x');
   const key = req.headers['sec-websocket-key'];
   if (!key) { try { sock.destroy(); } catch (e) {} return; }
+  // VNC relay branch (additive)
+  if (u.pathname === RELAY_PATH) {
+    const token = u.searchParams.get('token') || '';
+    const role = u.searchParams.get('role') || '';
+    if (!RELAY_TOKEN || token !== RELAY_TOKEN || (role !== 'desktop' && role !== 'browser')) {
+      try { sock.destroy(); } catch (e) {} return;
+    }
+    try {
+      sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + wsAccept(key) + '\r\n\r\n');
+    } catch (e) { return; }
+    if (role === 'desktop') {
+      if (relayDesktop && !relayDesktop.closed) {
+        try { relayDesktop.sock.destroy(); } catch (e) {}
+      }
+      relayDesktop = makeRelaySide(sock, 'desktop');
+    } else {
+      if (!relayDesktop || relayDesktop.closed) { try { sock.destroy(); } catch (e) {} return; } // no desktop yet
+      if (relayBrowser && !relayBrowser.closed) { try { sock.destroy(); } catch (e) {} return; } // one browser at a time
+      relayBrowser = makeRelaySide(sock, 'browser');
+      relayBrowser.peer = relayDesktop;
+      relayDesktop.peer = relayBrowser;
+      // Flush anything the desktop already sent before the browser paired
+      // (e.g. x11vnc's RFB version string).
+      for (const [from, to] of [[relayDesktop, relayBrowser], [relayBrowser, relayDesktop]]) {
+        if (from.pending.length) {
+          const m = from.pending;
+          from.pending = Buffer.alloc(0);
+          try { to.sock.write(encodeFrame(m, 2)); } catch (e) {}
+        }
+      }
+    }
+    if (head && head.length) sock.emit('data', head);
+    return;
+  }
+  if (req.url !== PATH) { try { sock.destroy(); } catch (e) {} return; }
   try {
     sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + wsAccept(key) + '\r\n\r\n');
   } catch (e) { return; }
