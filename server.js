@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 const PORT = Number(process.env.APP_PORT || process.env.PORT || 8080);
 const ID = process.env.NODE_ID || '11111111-2222-3333-4444-555555555555';
 const UUID = Buffer.from(ID.replace(/-/g, ''), 'hex');
-const PATH = '/vless';
+const PATH = process.env.VLESS_PATH || '/vless';
 const TARGET_HOST = 'example.com';
 
 function wsAccept(key) {
@@ -190,101 +190,7 @@ function handleWs(sock) {
   });
 }
 
-function wsTest(target) {
-  return new Promise((resolve) => {
-    const out = { target: target.label, ws101: false, handshake: false, exampleStatus: null, snippet: '', error: '' };
-    const key = crypto.randomBytes(16).toString('base64');
-    const req = 'GET ' + PATH + ' HTTP/1.1\r\nHost: ' + target.hostHeader + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ' + key + '\r\nSec-WebSocket-Version: 13\r\n\r\n';
-    let sock;
-    try {
-      sock = target.useTls ? tls.connect(443, target.hostname, { servername: target.hostname }) : net.connect(PORT, '127.0.0.1');
-    } catch (e) {
-      out.error = String(e && e.message || e);
-      resolve(out);
-      return;
-    }
-    let done = false;
-    const timer = setTimeout(() => finish('timeout'), 12000);
-    let buf = Buffer.alloc(0);
-    let stage = 'http';
-    const payloads = [];
-    let sent = false;
-    function sendReq() {
-      if (sent) return;
-      sent = true;
-      try { sock.write(req); } catch (e) { finish(String(e && e.message || e)); }
-    }
-    function finish(err) {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { sock.destroy(); } catch (e) {}
-      if (err) out.error = err;
-      const all = Buffer.concat(payloads);
-      if (all.length >= 2) {
-        out.handshake = true;
-        const httpBuf = all.subarray(2);
-        const text = httpBuf.toString('utf8', 0, Math.min(httpBuf.length, 4000));
-        const m = text.match(/HTTP\/1\.[01] (\d{3})/);
-        if (m) out.exampleStatus = Number(m[1]);
-        const idx = text.indexOf('\r\n\r\n');
-        out.snippet = (idx === -1 ? text : text.slice(idx + 4)).slice(0, 300);
-        out.hasHtml = text.indexOf('<html') !== -1 || text.indexOf('Example Domain') !== -1;
-      }
-      resolve(out);
-    }
-    sock.on('error', (e) => finish(String(e && e.message || e)));
-    sock.on('connect', sendReq);
-    sock.on('secureConnect', sendReq);
-    sock.on('data', (chunk) => {
-      if (done) return;
-      buf = Buffer.concat([buf, chunk]);
-      if (stage === 'http') {
-        const idx = buf.indexOf('\r\n\r\n');
-        if (idx === -1) return;
-        const head = buf.subarray(0, idx).toString('utf8');
-        out.ws101 = head.indexOf('101') !== -1;
-        if (!out.ws101) { finish('no 101, got: ' + head.split('\r\n')[0]); return; }
-        buf = buf.subarray(idx + 4);
-        stage = 'ws';
-        const portBuf = Buffer.alloc(2);
-        portBuf.writeUInt16BE(80, 0);
-        const header = Buffer.concat([Buffer.from([0]), UUID, Buffer.from([0, 1]), portBuf, Buffer.from([2, TARGET_HOST.length]), Buffer.from(TARGET_HOST)]);
-        const body = Buffer.from('GET / HTTP/1.1\r\nHost: ' + TARGET_HOST + '\r\nConnection: close\r\n\r\n');
-        try { sock.write(encodeClientFrame(Buffer.concat([header, body]))); } catch (e) { finish(String(e && e.message || e)); return; }
-      }
-      while (stage === 'ws') {
-        const f = parseFrame(buf);
-        if (!f) break;
-        buf = f.rest;
-        if (f.opcode === 2 || f.opcode === 1) payloads.push(f.payload);
-        if (f.opcode === 8) { finish(''); return; }
-        const total = payloads.reduce((n, b) => n + b.length, 0);
-        if (total > 4096) { finish(''); return; }
-      }
-    });
-    sock.on('close', () => { if (!done) finish(payloads.length ? '' : 'closed before data'); });
-  });
-}
-
 const server = http.createServer((req, res) => {
-  if (req.url === '/check') {
-    const host = req.headers.host || '';
-    const primary = { label: 'wss-public', useTls: true, hostname: host.split(':')[0], hostHeader: host };
-    wsTest(primary).then((r1) => {
-      if (r1.exampleStatus === 200) {
-        sendCheck(r1, null);
-      } else {
-        wsTest({ label: 'ws-local', useTls: false, hostname: '127.0.0.1', hostHeader: '127.0.0.1:' + PORT }).then((r2) => sendCheck(r1, r2));
-      }
-    });
-    function sendCheck(r1, r2) {
-      const ok = (r1.exampleStatus === 200) || (r2 && r2.exampleStatus === 200);
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: ok, host: host, path: PATH, primary: r1, fallback: r2 }, null, 2));
-    }
-    return;
-  }
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.end('ok');
 });
